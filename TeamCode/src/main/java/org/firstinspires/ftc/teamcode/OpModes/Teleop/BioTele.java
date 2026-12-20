@@ -22,7 +22,7 @@ import dev.nextftc.robot.triggers.Trigger;
 public class BioTele extends NextOpMode {
     public static Pose botPose;
     public static Pose defaultTelePose = new Pose(72,72,Math.toRadians(90));
-    public static Pose startingPose = new Pose(10, 10, Math.toRadians(180));
+    public static Pose startingPose = new Pose(8.3, 10.15, Math.toRadians(0));
     public static double targetVel = 580;
 
     public static double targetVel2 = -580;
@@ -30,6 +30,7 @@ public class BioTele extends NextOpMode {
     private Pose loadedPose;
     private boolean wasAiming = false;
     private boolean angleApplied = false;
+    private long lastLoopNanos = 0;
 
     public BioTele(Robot robot){
         super(robot);
@@ -115,6 +116,9 @@ public class BioTele extends NextOpMode {
         double actualAngle = robot.getIntake().getActualAngle();
         TurretState.save(actualAngle);   // keep latest angle stored every loop
         robot.getTurretServos().setCurrentPos(actualAngle);
+        // Always track robot motion (even when not aiming) so velocity / lead data is fresh.
+        robot.getTurretServos().trackRobot(botPose);
+        // Plain aim angle, used for telemetry only.
         double angle = robot.getTurretServos().calculateAimAngle(botPose.x(), botPose.y(), botPose.heading());
 
         double turretAngle = robot.getIntake().getCurrentAngle();
@@ -131,8 +135,8 @@ public class BioTele extends NextOpMode {
 
         // Hold gamepad 1 A to aim the turret at the goal; release to give it back to the bumpers.
         if(gamepad1.a){
-            robot.getTurretServos().setTargetPos(angle);
-            robot.getTurretServos().setClosedLoop(true);
+            // Lead-compensated target + analytic velocity feedforward + kPV, all inside TurretServos.
+            robot.getTurretServos().aimAtGoal();
             wasAiming = true;
         }
         else if(wasAiming){
@@ -148,6 +152,15 @@ public class BioTele extends NextOpMode {
         Telemetry.log("Actual angle", actualAngle);
         Telemetry.log("aim angle", angle);
         Telemetry.log("turret error", robot.getTurretServos().getError());
+        Telemetry.log("turret target vel", robot.getTurretServos().getTargetVelocity());
+        Telemetry.log("turret measured vel", robot.getTurretServos().getMeasuredVelocity());
+        Telemetry.log("turret output", robot.getTurretServos().getOutput());
+        Telemetry.log("robot vx", robot.getTurretServos().getRobotVx());
+        Telemetry.log("robot vy", robot.getTurretServos().getRobotVy());
+        Telemetry.log("robot omega", robot.getTurretServos().getRobotOmega());
+        long nowNanos = System.nanoTime();
+        if (lastLoopNanos != 0) Telemetry.log("loop ms", (nowNanos - lastLoopNanos) / 1e6);
+        lastLoopNanos = nowNanos;
         Telemetry.log("Bot Pose", botPose.toString());
         Telemetry.log("heading", Math.toDegrees(botPose.heading()));
     }

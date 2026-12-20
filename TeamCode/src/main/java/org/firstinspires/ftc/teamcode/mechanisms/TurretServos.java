@@ -16,19 +16,43 @@ import dev.nextftc.robot.Mechanism;
  * setCurrentPos() from the encoder on the intakeMotor port.
  *
  * Closed loop, every periodic():
- *   power = PID(target - angle) + feedforward(targetVel, targetAccel)
- * where targetVel/targetAccel come from TargetDerivatives. Gains are public static so they can
- * be edited live in FTC Dashboard; the PID/feedforward objects are rebuilt when a gain changes.
+ *   power = PID(target - angle)                      position feedback
+ *         + feedforward(targetVel, targetAccel)      kS / kV / kA
+ *         + kPV * (targetVel - measuredVel)          velocity feedback  (the "kPV" term)
+ *
+ * targetVel comes from one of two places:
+ *   - aimAtGoal(): computed analytically from the robot's field velocity + angular velocity, so the
+ *     turret knows exactly how fast it must turn to stay on the goal (no filtered differencing).
+ *   - otherwise (setTargetPos only, e.g. autos / tuner): differenced from the target by
+ *     TargetDerivatives, like before.
+ *
+ * aimAtGoal() also aims at where the robot will be leadSeconds from now, which hides pose/servo latency.
+ *
+ * Gains are public static so they can be edited live in FTC Dashboard; the PID/feedforward objects
+ * are rebuilt when a gain changes.
  */
 @Config
 public class TurretServos implements Mechanism {
 
     public static double kP = 0.015;
     public static double kI = 0.0;
-    public static double kD = 0.0008;
-    public static double kS = 0.0007;
+    public static double kD = 0.001;   // overlaps with kPV; lower toward 0 as you raise kPV
+    public static double kS = 0.02;
     public static double kV = 0.001;
     public static double kA = 0.0;
+
+    // Velocity feedback: power per (deg/s) of (targetVel - measuredVel).
+    public static double kPV = 0.0006;
+    // Smoothing of the measured turret velocity. 1 = none (noisy), smaller = smoother but delayed.
+    public static double velFilterAlpha = 0.5;
+    // Extra power in the direction of the error to break through servo deadband. 0 = off.
+    public static double stictionPower = 0.05;
+    public static double stictionDeadband = 2.0;   // degrees; no stiction boost inside this error
+
+    // Aim at where the robot will be this many seconds from now (seconds). 0 = off.
+    public static double leadSeconds = 0.11;
+    // Smoothing of the robot velocity estimated from pose. 1 = none, smaller = smoother.
+    public static double robotVelAlpha = 0.5;
 
     public static double maxPower = 1.0;
     // Flip to -1 if positive power moves the turret toward a LOWER encoder angle.
@@ -69,6 +93,26 @@ public class TurretServos implements Mechanism {
     private double aimGoalY = 0;
     private double aimFieldAngleDeg = 0;
 
+    // external (analytic) target velocity, deg/s
+    private double extVelDeg = 0;
+    private boolean useExtVel = false;
+    private double usedTargetVel = 0;
+
+    // measured turret velocity, deg/s
+    private double measVel = 0;
+    private double lastVelPos = 0;
+    private long lastVelNanos = 0;
+    private boolean velInit = false;
+    private static final double MAX_PLAUSIBLE_TURRET_VEL = 3000.0;   // deg/s; ignore encoder jumps
+
+    // robot velocity estimated from pose (field frame): in/s, in/s, rad/s
+    private double robotVx = 0, robotVy = 0, robotOmega = 0;
+    private double lastRobotX = 0, lastRobotY = 0, lastRobotHeading = 0;
+    private long lastRobotNanos = 0;
+    private boolean robotInit = false;
+    private static final double MAX_PLAUSIBLE_ROBOT_VEL = 150.0;     // in/s; larger = pose was reset
+    private static final double MAX_PLAUSIBLE_ROBOT_OMEGA = 30.0;    // rad/s
+
     private final TargetDerivatives targetDeriv = new TargetDerivatives();
     private PIDController turretPID = new PIDController(kP, kI, kD);
     private SimpleFeedforward turretFeedforward = new SimpleFeedforward(kS, kV, kA);
@@ -96,7 +140,16 @@ public class TurretServos implements Mechanism {
     }
 
     // ---------- closed loop ----------
-    public void setTargetPos(double target) { targPos = target; }
+    /** Sets the target angle. Target velocity then comes from differencing, until setTargetVelocity() is called. */
+    public void setTargetPos(double target) {
+        targPos = target;
+        useExtVel = false;
+    }
+    /** Target velocity in deg/s (use after setTargetPos in the same loop). */
+    public void setTargetVelocity(double degPerSec) {
+        extVelDeg = degPerSec;
+        useExtVel = true;
+    }
     public void setCurrentPos(double POS) { currentPos = POS; }
     public void setBotPose(Pose robotposition) { botPose = robotposition; }
 
@@ -110,6 +163,57 @@ public class TurretServos implements Mechanism {
 
     public double getError() { return error; }
     public double getOutput() { return output; }
+    public double getMeasuredVelocity() { return measVel; }
+    public double getTargetVelocity() { return usedTargetVel; }
+    public double getRobotVx() { return robotVx; }
+    public double getRobotVy() { return robotVy; }
+    public double getRobotOmega() { return robotOmega; }
+
+    // ---------- robot motion tracking ----------
+    /**
+     * Call EVERY loop with the robot's current pose (even when not aiming), so the robot velocity
+     * estimate is always fresh. Also stores the pose for aimAtGoal().
+     */
+    public void trackRobot(Pose pose) {
+        botPose = pose;
+        long now = System.nanoTime();
+
+        if (!robotInit) {
+            lastRobotX = pose.x();
+            lastRobotY = pose.y();
+            lastRobotHeading = pose.heading();
+            lastRobotNanos = now;
+            robotVx = robotVy = robotOmega = 0;
+            robotInit = true;
+            return;
+        }
+
+        double dt = (now - lastRobotNanos) * 1e-9;
+        if (dt < 1e-3) return;   // too close together; keep accumulating
+
+        if (dt > 0.25) {         // long gap: don't trust a difference across it
+            robotVx = robotVy = robotOmega = 0;
+        } else {
+            double rawVx = (pose.x() - lastRobotX) / dt;
+            double rawVy = (pose.y() - lastRobotY) / dt;
+            double rawOmega = normalizeRad(pose.heading() - lastRobotHeading) / dt;
+
+            if (Math.hypot(rawVx, rawVy) > MAX_PLAUSIBLE_ROBOT_VEL
+                    || Math.abs(rawOmega) > MAX_PLAUSIBLE_ROBOT_OMEGA) {
+                // pose was teleported (setPose); ignore this sample
+                robotVx = robotVy = robotOmega = 0;
+            } else {
+                robotVx += robotVelAlpha * (rawVx - robotVx);
+                robotVy += robotVelAlpha * (rawVy - robotVy);
+                robotOmega += robotVelAlpha * (rawOmega - robotOmega);
+            }
+        }
+
+        lastRobotX = pose.x();
+        lastRobotY = pose.y();
+        lastRobotHeading = pose.heading();
+        lastRobotNanos = now;
+    }
 
     // ---------- auto-aim ----------
     private static double normalize180(double deg) {
@@ -117,6 +221,12 @@ public class TurretServos implements Mechanism {
         if (deg > 180.0) deg -= 360.0;
         if (deg <= -180.0) deg += 360.0;
         return deg;
+    }
+
+    private static double normalizeRad(double rad) {
+        while (rad > Math.PI) rad -= 2.0 * Math.PI;
+        while (rad <= -Math.PI) rad += 2.0 * Math.PI;
+        return rad;
     }
 
     /** Picks the equivalent angle (deg + 360k) that is inside the limits and closest to reference. */
@@ -162,15 +272,54 @@ public class TurretServos implements Mechanism {
         return wrapIntoRange(desired, currentPos);
     }
 
-    /** Same, using the pose last given to setBotPose(). Returns the current target if there is none. */
+    /** Same, using the pose last given to setBotPose()/trackRobot(). Returns the current target if there is none. */
     public double calculateAimAngle() {
         if (botPose == null) return targPos;
         return calculateAimAngle(botPose.x(), botPose.y(), botPose.heading());
     }
 
-    /** Call every loop: points the turret at the goal using the closed-loop controller. */
+    /**
+     * Turret rate (deg/s) needed to keep pointing at the goal while the robot moves.
+     * Field-frame robot velocity (in/s) and angular velocity omega (rad/s).
+     * Uses the goal chosen by the most recent calculateAimAngle() call.
+     */
+    public double calculateAimVelocity(double x, double y, double heading,
+                                       double vx, double vy, double omega) {
+        // Pivot offset from the tracked point, in the field frame
+        double ox = turretForwardOffset * Math.cos(heading) - turretLeftOffset * Math.sin(heading);
+        double oy = turretForwardOffset * Math.sin(heading) + turretLeftOffset * Math.cos(heading);
+
+        double turretX = x + ox;
+        double turretY = y + oy;
+        // Pivot velocity = robot velocity + omega x offset
+        double tvx = vx - omega * oy;
+        double tvy = vy + omega * ox;
+
+        double rx = aimGoalX - turretX;
+        double ry = aimGoalY - turretY;
+        double r2 = rx * rx + ry * ry;
+        if (r2 < 1e-6) return 0;
+
+        double bearingRate = (ry * tvx - rx * tvy) / r2;   // rad/s, field-frame bearing to goal
+        return Math.toDegrees(angleSign * (bearingRate - omega));
+    }
+
+    /**
+     * Call every loop while aiming (after trackRobot): points the turret at the goal, using lead
+     * compensation and an analytic velocity feedforward, and turns closed loop on.
+     */
     public void aimAtGoal() {
-        setTargetPos(calculateAimAngle());
+        if (botPose == null) return;
+
+        double px = botPose.x() + robotVx * leadSeconds;
+        double py = botPose.y() + robotVy * leadSeconds;
+        double ph = botPose.heading() + robotOmega * leadSeconds;
+
+        double angle = calculateAimAngle(px, py, ph);   // also selects the goal
+        double ff = calculateAimVelocity(px, py, ph, robotVx, robotVy, robotOmega);
+
+        setTargetPos(angle);        // clears the external velocity flag...
+        setTargetVelocity(ff);      // ...so set it after
         setClosedLoop(true);
     }
 
@@ -178,9 +327,33 @@ public class TurretServos implements Mechanism {
     public double getAimGoalY() { return aimGoalY; }
     public double getAimFieldAngle() { return aimFieldAngleDeg; }
 
+    // ---------- measured turret velocity ----------
+    private void updateMeasuredVelocity() {
+        long now = System.nanoTime();
+        if (!velInit) {
+            lastVelPos = currentPos;
+            lastVelNanos = now;
+            measVel = 0;
+            velInit = true;
+            return;
+        }
+        double dt = (now - lastVelNanos) * 1e-9;
+        if (dt < 1e-3) return;   // keep accumulating
+
+        double raw = (currentPos - lastVelPos) / dt;
+        if (Math.abs(raw) < MAX_PLAUSIBLE_TURRET_VEL) {
+            measVel += velFilterAlpha * (raw - measVel);
+        } else {
+            measVel = 0;         // encoder was re-zeroed / jumped
+        }
+        lastVelPos = currentPos;
+        lastVelNanos = now;
+    }
+
     @Override
     public void periodic() {
         Pos1 = currentPos;
+        updateMeasuredVelocity();
         targetDeriv.update(targPos);
 
         if (closedLoop) {
@@ -196,8 +369,17 @@ public class TurretServos implements Mechanism {
             double target = Math.max(minAngle, Math.min(maxAngle, targPos));
             error = target - currentPos;
 
+            double targetVel = useExtVel ? extVelDeg : targetDeriv.getVelocity();
+            double targetAccel = useExtVel ? 0.0 : targetDeriv.getAcceleration();
+            usedTargetVel = targetVel;
+
             double u = turretPID.calculate(error)
-                    + turretFeedforward.calculate(targetDeriv.getVelocity(), targetDeriv.getAcceleration());
+                    + turretFeedforward.calculate(targetVel, targetAccel)
+                    + kPV * (targetVel - measVel);
+
+            if (stictionPower != 0.0 && Math.abs(error) > stictionDeadband) {
+                u += Math.abs(stictionPower) * Math.signum(error);
+            }
 
             if (currentPos >= maxAngle && u > 0) u = 0;   // never push past a limit
             if (currentPos <= minAngle && u < 0) u = 0;
@@ -208,6 +390,7 @@ public class TurretServos implements Mechanism {
         } else {
             error = 0;
             output = 0;
+            usedTargetVel = 0;
         }
 
         turretServo2.setPower(turretServo1.getPower());
