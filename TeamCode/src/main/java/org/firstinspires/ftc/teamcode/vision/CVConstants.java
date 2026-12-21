@@ -3,9 +3,9 @@ package org.firstinspires.ftc.teamcode.vision;
 import com.pedropathing.math.Matrix;
 
 public class CVConstants {
-    public static final double CAMERA_HEIGHT = 7.1; // CHANGE THIS
-    public static final double CAMERA_PITCH = Math.toRadians(1.3); // CHANGE THIS
-    public static final double FORWARD_OFFSET = 3; // CHANGE THIS
+    public static final double CAMERA_HEIGHT = 7; // CHANGE THIS
+    public static final double CAMERA_PITCH = Math.toRadians(20); // CHANGE THIS
+    public static final double FORWARD_OFFSET = 7; // CHANGE THIS
 
     public static final Matrix xyzConverter = new Matrix(
             new double[][] {

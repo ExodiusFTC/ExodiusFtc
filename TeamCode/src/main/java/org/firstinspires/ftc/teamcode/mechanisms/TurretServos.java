@@ -34,15 +34,15 @@ import dev.nextftc.robot.Mechanism;
 @Config
 public class TurretServos implements Mechanism {
 
-    public static double kP = 0.015;
+    public static double kP = 0.01;
     public static double kI = 0.0;
-    public static double kD = 0.001;   // overlaps with kPV; lower toward 0 as you raise kPV
+    public static double kD = 0.0005;   // overlaps with kPV; lower toward 0 as you raise kPV
     public static double kS = 0.02;
-    public static double kV = 0.001;
+    public static double kV = 0.00;
     public static double kA = 0.0;
 
     // Velocity feedback: power per (deg/s) of (targetVel - measuredVel).
-    public static double kPV = 0.0006;
+    public static double kPV = 0.001;
     // Smoothing of the measured turret velocity. 1 = none (noisy), smaller = smoother but delayed.
     public static double velFilterAlpha = 0.5;
     // Extra power in the direction of the error to break through servo deadband. 0 = off.
@@ -50,7 +50,7 @@ public class TurretServos implements Mechanism {
     public static double stictionDeadband = 2.0;   // degrees; no stiction boost inside this error
 
     // Aim at where the robot will be this many seconds from now (seconds). 0 = off.
-    public static double leadSeconds = 0.11;
+    public static double leadSeconds = 0.15;
     // Smoothing of the robot velocity estimated from pose. 1 = none, smaller = smoother.
     public static double robotVelAlpha = 0.5;
 
